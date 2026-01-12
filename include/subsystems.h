@@ -1,0 +1,14 @@
+extern bool driver_intake_override;
+extern bool loader_up;
+extern bool wing_up;
+extern bool lift_up;
+extern bool hood_up;
+void lever_control();
+void set_lever_state(std::string state, double target = 530, double speed = 100);
+std::string get_lever_state();
+void intake_anti_jam();
+void toggle_loader();
+void toggle_wing();
+void toggle_lift();
+void toggle_hood();
+void update_toggles();

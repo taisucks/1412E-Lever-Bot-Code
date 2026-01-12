@@ -1,445 +1,583 @@
-// mcl_4sensors.hpp/.cpp combined
-// Monte Carlo Localization for PROS V5 + lemlib using 4 distance sensors (front, right, back, left)
-
+#include "mcl.hpp"
+#include "config.h"
+#include "lemlib/chassis/chassis.hpp"
 #include "main.h"
-#include "lemlib/api.hpp"
-#include <random>
-#include <vector>
-#include <algorithm>
+#include "pros/rtos.hpp"
 #include <cmath>
-#include <numeric>
-#include <chrono>
+#include <iostream>
+#include <random>
+// Constants
+const int PARTICLE_QUANTITY = 7500; // tune
 
-// ---------------------------
-// Config / constants (EDIT THESE)
-// ---------------------------
-static constexpr int FRONT_DIST_PORT = 11;
-static constexpr int RIGHT_DIST_PORT = 12;
-static constexpr int BACK_DIST_PORT  = 13;
-static constexpr int LEFT_DIST_PORT  = 14;
+namespace {
+// Global vector of particles; we'll resize it during initialization.
+std::vector<Particle> particles;
+std::random_device rd;
+std::mt19937 gen(rd()); // Mersenne Twister random number generator
+std::normal_distribution<float> noise_x(0.0f,
+                                        0.1f); // Mean 0, std dev 0.1 inches
+std::normal_distribution<float> noise_y(0.0f,
+                                        0.1f); // Mean 0, std dev 0.1 inches
+std::normal_distribution<float> noise_theta(0.0f, 5.0f); // Std dev 5.0 degrees
 
-// Field dims in mm (edit to your competition field)
-static constexpr double FIELD_WIDTH_MM  = 2240.0; // X dimension (left->right)
-static constexpr double FIELD_LENGTH_MM = 3580.0; // Y dimension (bottom->top)
+// Track the last odometry pose for odometry delta calculations
+lemlib::Pose lastOdomPose(0, 0, 0);
 
-// Sensor offsets relative to robot origin (mm). Edit these to match your robot.
-// Convention: +X right, +Y forward.
-static constexpr double FRONT_SENSOR_X = 0.0;
-static constexpr double FRONT_SENSOR_Y = 160.0;
+// Add these new variables
+pros::Task *mclTaskHandle = nullptr;
+bool mclRunning = false;
+lemlib::Chassis *chassisPtr = &chassis;
 
-static constexpr double RIGHT_SENSOR_X = 150.0;
-static constexpr double RIGHT_SENSOR_Y = 0.0;
+// Add constants for the task
+const int MCL_DELAY = 20;              // Run at 50Hz
+const float FIELD_DIMENSIONS = 144.0f; // Corrected to 144 inches
 
-static constexpr double BACK_SENSOR_X  = 0.0;
-static constexpr double BACK_SENSOR_Y  = -160.0;
+// Sensor offsets relative to the tracking center (in inches)
+const float NORTH_SENSOR_X_OFFSET = 3.5f; // Example offset, adjust as needed
+const float NORTH_SENSOR_Y_OFFSET = 4.67f; // Example offset, adjust as needed
 
-static constexpr double LEFT_SENSOR_X  = -150.0;
-static constexpr double LEFT_SENSOR_Y  = 0.0;
+const float SOUTH_SENSOR_X_OFFSET = 2.75f; // Example offset, adjust as needed
+const float SOUTH_SENSOR_Y_OFFSET = -5.67f; // Example offset, adjust as needed
 
-// Sensor angles relative to robot frame (radians).
-static constexpr double FRONT_SENSOR_ANGLE = 0.0;
-static constexpr double RIGHT_SENSOR_ANGLE = -M_PI_2; // -90 deg (points to robot right)
-static constexpr double BACK_SENSOR_ANGLE  = M_PI;     // 180 deg
-static constexpr double LEFT_SENSOR_ANGLE  = M_PI_2;  // +90 deg
+const float EAST_SENSOR_X_OFFSET = 4.5f; // Example offset, adjust as needed
+const float EAST_SENSOR_Y_OFFSET = 4.67f; // Example offset, adjust as needed
 
-// PF settings
-static constexpr size_t N_PARTICLES = 600;
-static constexpr double MIN_WEIGHT = 1e-12;
+const float WEST_SENSOR_X_OFFSET = -4.5f; // Example offset, adjust as needed
+const float WEST_SENSOR_Y_OFFSET = 4.67f; // Example offset, adjust as needed
 
-static constexpr double MOTION_NOISE_XY_STD = 10.0;
-static constexpr double MOTION_NOISE_THETA_STD = 0.015;
+// Add boolean flags to control sensor usage
+bool useNorthSensor = true;
+bool useSouthSensor = true;
+bool useEastSensor = true;
+bool useWestSensor = true;
 
-static constexpr double SENSOR_NOISE_STD = 40.0;
+// Add sigma values for distance-dependent noise
+const float sigma_close_range =
+    0.3f; // Sigma for distances below 200mm (approx 7.87 inches)
+const float sigma_far_range = 1.0f; // Sigma for distances above 200mm
+const float DISTANCE_THRESHOLD_INCHES = 7.87f; // 200mm in inches
 
-static constexpr int SENSOR_MIN_MM = 20;
-static constexpr int SENSOR_MAX_MM = 2000;
+// Add variables for update frequency control
+int lastUpdateTime = 0;           // Timestamp of the last MCL update
+const int UPDATE_INTERVAL = 1000; // Update interval in milliseconds (1 second)
+lemlib::Pose lastUpdatedPose(0, 0, 0); // Last pose at which MCL was updated
+const float MIN_MOTION_THRESHOLD =
+    0.25f; // Minimum motion in inches to trigger update
 
-static constexpr double RESAMPLE_NEFF_RATIO = 0.5;
+// Add constant for motion noise threshold
+const float MOTION_NOISE_THRESHOLD =
+    0.25f; // Threshold to consider motion as static
 
-static std::mt19937 rng((unsigned)std::chrono::high_resolution_clock::now().time_since_epoch().count());
+const float UNIFORM_WEIGHT_FACTOR =
+    0.0001f;                   // Small uniform weight factor, tune as needed
+const float MIN_WEIGHT = 0.1f; // Minimum weight floor for particles
+const int RESAMPLING_INTERVAL = 3; // Only resample every 3rd update
 
-// ---------------------------
-// Structures & utilities
-// ---------------------------
-struct Pose { double x; double y; double theta; };
-struct Particle { Pose pose; double weight; };
+// Add variables to store previous sensor readings
+float prev_north_dist = -1.0f; // Initialize with an out-of-range value
+float prev_south_dist = -1.0f;
+float prev_east_dist = -1.0f;
+float prev_west_dist = -1.0f;
+const float DISTANCE_CHANGE_THRESHOLD = 0.25f; // Adjust based on sensor noise
 
-static double wrapAngle(double a) {
-    while (a >= M_PI) a -= 2.0 * M_PI;
-    while (a < -M_PI) a += 2.0 * M_PI;
-    return a;
+// Add this at the global scope
+lemlib::Pose filteredPose(0, 0, 0); // {{ Added filteredPose }}
+const float FILTER_ALPHA =
+    0.3f; // Smoothing factor (0.3 = 30% new, 70% old) {{ Added FILTER_ALPHA }}
+const float ODOMETRY_TRUST_FACTOR =
+    0.5f; // 0.5 = equal trust in odometry and sensors {{ Added
+          // ODOMETRY_TRUST_FACTOR }}
+} // namespace
+
+// Initialize particles around an initial pose estimate
+void initializeParticles(const lemlib::Pose &initialPose) {
+  particles.resize(PARTICLE_QUANTITY);
+  lastOdomPose = initialPose;
+
+  std::normal_distribution<float> x_dist(initialPose.x, 1.0);
+  std::normal_distribution<float> y_dist(initialPose.y, 1.0);
+  std::normal_distribution<float> theta_dist(initialPose.theta, 0.0);
+
+  for (auto &particle : particles) {
+    particle = Particle(lemlib::Pose(x_dist(gen), y_dist(gen), theta_dist(gen)),
+                        1.0f / PARTICLE_QUANTITY);
+  }
 }
 
-static double gaussianProb(double diff, double sigma) {
-    double var = sigma * sigma;
-    double denom = std::sqrt(2.0 * M_PI * var);
-    return std::exp(- (diff * diff) / (2.0 * var)) / denom;
+// Update particles based on robot motion (prediction step)
+void motionUpdate(const lemlib::Pose &localOdomDelta) {
+  float motion_magnitude = std::sqrt(localOdomDelta.x * localOdomDelta.x +
+                                     localOdomDelta.y * localOdomDelta.y);
+
+  // Only add noise if motion is significant
+  const float MIN_MOTION_FOR_NOISE =
+      0.5f; // Increased threshold for adding noise {{ Added
+            // MIN_MOTION_FOR_NOISE and increased threshold }}
+  bool add_noise =
+      motion_magnitude > MIN_MOTION_FOR_NOISE; // Use MIN_MOTION_FOR_NOISE
+
+  // Reduced noise values
+  std::normal_distribution<float> motion_noise(
+      0.0, 0.03); // Reduced from 0.1 {{ Reduced motion_noise std dev }}
+  std::normal_distribution<float> rotation_noise(
+      0.0, 0.05); // Small rotation noise {{ Added rotation_noise std dev }}
+
+  for (auto &particle : particles) {
+    float theta_rad = particle.pose.theta * M_PI / 180.0f;
+    float dx_global =
+        localOdomDelta.x * cos(theta_rad) - localOdomDelta.y * sin(theta_rad);
+    float dy_global =
+        localOdomDelta.x * sin(theta_rad) + localOdomDelta.y * cos(theta_rad);
+
+    // Scale noise based on motion magnitude
+    float noise_scale =
+        add_noise
+            ? std::min(1.0f, motion_magnitude / 2.0f)
+            : 0.0f; // Scale noise {{ Scaled noise based on motion magnitude }}
+
+    particle.pose.x +=
+        dx_global +
+        noise_scale * motion_noise(gen); // Apply scaled motion noise
+    particle.pose.y +=
+        dy_global +
+        noise_scale * motion_noise(gen); // Apply scaled motion noise
+    particle.pose.theta +=
+        localOdomDelta.theta +
+        noise_scale * rotation_noise(gen); // Apply scaled rotation noise
+
+    // Normalize theta to be within 0-360 degrees
+    particle.pose.theta = fmod(
+        particle.pose.theta, 360.0f); // Normalize theta {{ Normalized theta }}
+    if (particle.pose.theta <
+        0) { // Ensure theta is positive {{ Ensure theta is positive }}
+      particle.pose.theta +=
+          360.0f; // Add 360 if negative {{ Add 360 if negative }}
+    }
+  }
 }
 
-// ---------------------------
-// Ray-rectangle intersection (same as earlier)
-// ---------------------------
-static double rayRectIntersection(double ox, double oy, double dx, double dy) {
-    constexpr double INF_T = 1e9;
-    double bestT = INF_T;
-    if (std::fabs(dx) > 1e-9) {
-        double t = (0.0 - ox) / dx;
-        if (t > 1e-6) {
-            double y = oy + t * dy;
-            if (y >= -1e-6 && y <= FIELD_LENGTH_MM + 1e-6) bestT = std::min(bestT, t);
-        }
-        t = (FIELD_WIDTH_MM - ox) / dx;
-        if (t > 1e-6) {
-            double y = oy + t * dy;
-            if (y >= -1e-6 && y <= FIELD_LENGTH_MM + 1e-6) bestT = std::min(bestT, t);
-        }
+// Calculate expected sensor readings for a particle
+float predictSensorReading(const lemlib::Pose &particlePose,
+                           const char direction) {
+  float half_dimension = FIELD_DIMENSIONS / 2.0f; // 72 inches
+  float sensor_x = particlePose.x;
+  float sensor_y = particlePose.y;
+  float theta =
+      particlePose.theta * M_PI / 180.0f; // Robot orientation in radians
+
+  // Define the sensor's FOV (±12° from center)
+  const float FOV_HALF_ANGLE = 12.0f * M_PI / 180.0f; // 12° in radians
+
+  // Direction-specific center angle (assuming 0° is north)
+  float sensor_angle = 0.0f;
+  switch (direction) {
+  case 'N':
+    sensor_angle = 0.0f;
+    break; // Up (y = 72)
+  case 'S':
+    sensor_angle = M_PI;
+    break; // Down (y = -72)
+  case 'E':
+    sensor_angle = M_PI / 2.0f;
+    break; // Right (x = 72)
+  case 'W':
+    sensor_angle = 3.0f * M_PI / 2.0f;
+    break; // Left (x = -72)
+  default:
+    return -1.0f;
+  }
+
+  // Adjust sensor angle based on robot orientation
+  float center_angle = sensor_angle + theta;
+
+  // Calculate distances to boundaries along the edges of the FOV cone
+  float left_angle = center_angle - FOV_HALF_ANGLE;
+  float right_angle = center_angle + FOV_HALF_ANGLE;
+
+  // Parametric line equations: x = sensor_x + t * cos(angle), y = sensor_y + t
+  // * sin(angle) Find intersection with boundaries (t = distance to boundary)
+  float distances[4]; // Distances to north, south, east, west boundaries
+
+  // North boundary (y = 72)
+  float t_north_left = (half_dimension - sensor_y) / sin(left_angle);
+  float t_north_right = (half_dimension - sensor_y) / sin(right_angle);
+  distances[0] = (t_north_left > 0 && std::isfinite(t_north_left))
+                     ? t_north_left
+                     : std::numeric_limits<float>::max();
+  distances[0] =
+      std::min(distances[0], (t_north_right > 0 && std::isfinite(t_north_right))
+                                 ? t_north_right
+                                 : std::numeric_limits<float>::max());
+
+  // South boundary (y = -72)
+  float t_south_left = (-half_dimension - sensor_y) / sin(left_angle);
+  float t_south_right = (-half_dimension - sensor_y) / sin(right_angle);
+  distances[1] = (t_south_left > 0 && std::isfinite(t_south_left))
+                     ? t_south_left
+                     : std::numeric_limits<float>::max();
+  distances[1] =
+      std::min(distances[1], (t_south_right > 0 && std::isfinite(t_south_right))
+                                 ? t_south_right
+                                 : std::numeric_limits<float>::max());
+
+  // East boundary (x = 72)
+  float t_east_left = (half_dimension - sensor_x) / cos(left_angle);
+  float t_east_right = (half_dimension - sensor_x) / cos(right_angle);
+  distances[2] = (t_east_left > 0 && std::isfinite(t_east_left))
+                     ? t_east_left
+                     : std::numeric_limits<float>::max();
+  distances[2] =
+      std::min(distances[2], (t_east_right > 0 && std::isfinite(t_east_right))
+                                 ? t_east_right
+                                 : std::numeric_limits<float>::max());
+
+  // West boundary (x = -72)
+  float t_west_left = (-half_dimension - sensor_x) / cos(left_angle);
+  float t_west_right = (-half_dimension - sensor_x) / cos(right_angle);
+  distances[3] = (t_west_left > 0 && std::isfinite(t_west_left))
+                     ? t_west_left
+                     : std::numeric_limits<float>::max();
+  distances[3] =
+      std::min(distances[3], (t_west_right > 0 && std::isfinite(t_west_right))
+                                 ? t_west_right
+                                 : std::numeric_limits<float>::max());
+
+  // Find the minimum positive distance within FOV
+  float min_distance = std::numeric_limits<float>::max();
+  for (int i = 0; i < 4; ++i) {
+    if (distances[i] > 0 && distances[i] < min_distance) {
+      min_distance = distances[i];
     }
-    if (std::fabs(dy) > 1e-9) {
-        double t = (0.0 - oy) / dy;
-        if (t > 1e-6) {
-            double x = ox + t * dx;
-            if (x >= -1e-6 && x <= FIELD_WIDTH_MM + 1e-6) bestT = std::min(bestT, t);
-        }
-        t = (FIELD_LENGTH_MM - oy) / dy;
-        if (t > 1e-6) {
-            double x = ox + t * dx;
-            if (x >= -1e-6 && x <= FIELD_WIDTH_MM + 1e-6) bestT = std::min(bestT, t);
-        }
-    }
-    if (bestT > INF_T / 2.0) return INF_T;
-    return bestT;
+  }
+
+  // If no valid intersection, return a large value
+  if (min_distance == std::numeric_limits<float>::max()) {
+    return 72.0f; // Default to max field distance
+  }
+
+  return min_distance;
 }
 
-// expected range from particle for a sensor pose relative to robot origin
-static double expectedRangeToWalls(const Pose& particle, double sensor_rel_x, double sensor_rel_y, double sensor_rel_angle) {
-    double c = std::cos(particle.theta);
-    double s = std::sin(particle.theta);
-    double sx_world = particle.x + (c * sensor_rel_x - s * sensor_rel_y);
-    double sy_world = particle.y + (s * sensor_rel_x + c * sensor_rel_y);
-    double dir_angle = wrapAngle(particle.theta + sensor_rel_angle);
-    double dx = std::sin(dir_angle);
-    double dy = std::cos(dir_angle);
-    double t = rayRectIntersection(sx_world, sy_world, dx, dy);
-    if (t > 1e8) return SENSOR_MAX_MM;
-    double range_mm = t;
-    if (range_mm < SENSOR_MIN_MM) range_mm = SENSOR_MIN_MM;
-    if (range_mm > SENSOR_MAX_MM) range_mm = SENSOR_MAX_MM;
-    return range_mm;
+// Update particle weights based on sensor measurements
+void measurementUpdate(float north_dist, float south_dist, float east_dist,
+                       float west_dist) {
+  bool significant_change = false;
+  if (west_dist >= 0 && prev_west_dist >= 0 &&
+      std::abs(west_dist - prev_west_dist) > DISTANCE_CHANGE_THRESHOLD)
+    significant_change = true;
+  if (!significant_change)
+    return;
+
+  float total_weight = 0.0f;
+  for (auto &particle : particles) {
+    float particle_weight = 1.0f;
+    int valid_readings = 0;
+
+    auto getSigma = [&](float predicted_distance) {
+      return 10.0f; // Wide sigma to account for FOV uncertainty
+    };
+
+    if (west_dist >= 0) {
+      float predicted_west_dist = predictSensorReading(particle.pose, 'W');
+      float west_diff = std::abs(predicted_west_dist - west_dist);
+      float sigma = getSigma(predicted_west_dist);
+      float west_likelihood =
+          std::exp(-(west_diff * west_diff) / (2.0f * sigma * sigma));
+      particle_weight *= west_likelihood;
+      valid_readings++;
+    }
+
+    if (valid_readings > 0) {
+      particle.weight = std::max(particle_weight, 0.1f);
+    } else {
+      particle.weight = 0.1f;
+    }
+    total_weight += particle.weight;
+  }
+
+  if (total_weight > 0) {
+    for (auto &particle : particles) {
+      particle.weight /= total_weight;
+    }
+  }
+
+  prev_west_dist = west_dist;
 }
 
-// ---------------------------
-// MCL class (4 sensors)
-// ---------------------------
-class MCL4 {
-public:
-    MCL4(lemlib::Chassis& chassisRef,
-         pros::Distance& frontRef,
-         pros::Distance& rightRef,
-         pros::Distance& backRef,
-         pros::Distance& leftRef)
-    : chassis(chassisRef), frontDist(frontRef), rightDist(rightRef), backDist(backRef), leftDist(leftRef) {
-        particles.reserve(N_PARTICLES);
-        initUniformParticles();
+// Perform systematic resampling based on particle weights
+std::vector<Particle> weightedResample(const std::vector<Particle> &particles) {
+  std::vector<Particle> new_particles(PARTICLE_QUANTITY);
+  std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+
+  // Compute cumulative weights
+  std::vector<float> cumulative_weights(PARTICLE_QUANTITY);
+  cumulative_weights[0] = particles[0].weight;
+  for (size_t i = 1; i < PARTICLE_QUANTITY; ++i) {
+    cumulative_weights[i] = cumulative_weights[i - 1] + particles[i].weight;
+  }
+
+  // Systematic resampling
+  float step = 1.0f / PARTICLE_QUANTITY;
+  float r = dist(gen) * step; // Initial random offset
+  size_t index = 0;
+
+  for (size_t m = 0; m < PARTICLE_QUANTITY; ++m) {
+    float U = r + m * step;
+    while (index < PARTICLE_QUANTITY - 1 && U > cumulative_weights[index]) {
+      ++index;
     }
+    new_particles[m] = particles[index];
+    new_particles[m].weight =
+        1.0f / PARTICLE_QUANTITY; // Reset weights uniformly
+  }
 
-    void initUniformParticles() {
-        particles.clear();
-        std::uniform_real_distribution<double> ux(0.0, FIELD_WIDTH_MM);
-        std::uniform_real_distribution<double> uy(0.0, FIELD_LENGTH_MM);
-        std::uniform_real_distribution<double> utheta(-M_PI, M_PI);
-        for (size_t i = 0; i < N_PARTICLES; ++i) {
-            Particle p;
-            p.pose.x = ux(rng);
-            p.pose.y = uy(rng);
-            p.pose.theta = utheta(rng);
-            p.weight = 1.0 / static_cast<double>(N_PARTICLES);
-            particles.push_back(p);
-        }
-    }
-
-    void initAroundPose(const Pose& center, double radius_mm = 200.0, double ang_std = 0.25) {
-        particles.clear();
-        std::normal_distribution<double> nar(0.0, radius_mm / 3.0);
-        std::normal_distribution<double> nang(0.0, ang_std);
-        for (size_t i = 0; i < N_PARTICLES; ++i) {
-            Particle p;
-            p.pose.x = center.x + nar(rng);
-            p.pose.y = center.y + nar(rng);
-            p.pose.theta = wrapAngle(center.theta + nang(rng));
-            p.weight = 1.0 / static_cast<double>(N_PARTICLES);
-            particles.push_back(p);
-        }
-    }
-
-    void motionUpdate(double dx_robot, double dy_robot, double dtheta) {
-        std::normal_distribution<double> noise_x(0.0, MOTION_NOISE_XY_STD);
-        std::normal_distribution<double> noise_y(0.0, MOTION_NOISE_XY_STD);
-        std::normal_distribution<double> noise_theta(0.0, MOTION_NOISE_THETA_STD);
-        for (auto &p : particles) {
-            double c = std::cos(p.pose.theta);
-            double s = std::sin(p.pose.theta);
-            double dx_world = c * dx_robot - s * dy_robot;
-            double dy_world = s * dx_robot + c * dy_robot;
-            p.pose.x += dx_world + noise_x(rng);
-            p.pose.y += dy_world + noise_y(rng);
-            p.pose.theta = wrapAngle(p.pose.theta + dtheta + noise_theta(rng));
-            if (p.pose.x < 0.0) p.pose.x = 0.0;
-            if (p.pose.x > FIELD_WIDTH_MM) p.pose.x = FIELD_WIDTH_MM;
-            if (p.pose.y < 0.0) p.pose.y = 0.0;
-            if (p.pose.y > FIELD_LENGTH_MM) p.pose.y = FIELD_LENGTH_MM;
-        }
-    }
-
-    void measurementUpdateAndNormalize() {
-        int front_read = frontDist.get();
-        int right_read = rightDist.get();
-        int back_read  = backDist.get();
-        int left_read  = leftDist.get();
-
-        bool validFront = (front_read >= SENSOR_MIN_MM && front_read <= SENSOR_MAX_MM);
-        bool validRight = (right_read >= SENSOR_MIN_MM && right_read <= SENSOR_MAX_MM);
-        bool validBack  = (back_read  >= SENSOR_MIN_MM && back_read  <= SENSOR_MAX_MM);
-        bool validLeft  = (left_read  >= SENSOR_MIN_MM && left_read  <= SENSOR_MAX_MM);
-
-        if (!validFront && !validRight && !validBack && !validLeft) return;
-
-        double total_weight = 0.0;
-        for (auto &p : particles) {
-            double w = p.weight;
-            if (validFront) {
-                double expected = expectedRangeToWalls(p.pose, FRONT_SENSOR_X, FRONT_SENSOR_Y, FRONT_SENSOR_ANGLE);
-                double diff = static_cast<double>(front_read) - expected;
-                double like = gaussianProb(diff, SENSOR_NOISE_STD);
-                w *= like;
-            }
-            if (validRight) {
-                double expected = expectedRangeToWalls(p.pose, RIGHT_SENSOR_X, RIGHT_SENSOR_Y, RIGHT_SENSOR_ANGLE);
-                double diff = static_cast<double>(right_read) - expected;
-                double like = gaussianProb(diff, SENSOR_NOISE_STD);
-                w *= like;
-            }
-            if (validBack) {
-                double expected = expectedRangeToWalls(p.pose, BACK_SENSOR_X, BACK_SENSOR_Y, BACK_SENSOR_ANGLE);
-                double diff = static_cast<double>(back_read) - expected;
-                double like = gaussianProb(diff, SENSOR_NOISE_STD);
-                w *= like;
-            }
-            if (validLeft) {
-                double expected = expectedRangeToWalls(p.pose, LEFT_SENSOR_X, LEFT_SENSOR_Y, LEFT_SENSOR_ANGLE);
-                double diff = static_cast<double>(left_read) - expected;
-                double like = gaussianProb(diff, SENSOR_NOISE_STD);
-                w *= like;
-            }
-
-            if (w <= 0.0 || std::isnan(w)) w = MIN_WEIGHT;
-            p.weight = w;
-            total_weight += p.weight;
-        }
-
-        if (total_weight <= 0.0) {
-            double uniform = 1.0 / static_cast<double>(particles.size());
-            for (auto &p : particles) p.weight = uniform;
-            return;
-        }
-
-        for (auto &p : particles) {
-            p.weight /= total_weight;
-        }
-    }
-
-    double effectiveSampleSize() const {
-        double sumsq = 0.0;
-        for (const auto &p : particles) sumsq += (p.weight * p.weight);
-        if (sumsq <= 0.0) return 0.0;
-        return 1.0 / sumsq;
-    }
-
-    void resampleIfNeeded() {
-        double neff = effectiveSampleSize();
-        if (neff < RESAMPLE_NEFF_RATIO * static_cast<double>(particles.size())) {
-            systematicResample();
-        }
-    }
-
-    void systematicResample() {
-        std::vector<Particle> newParticles;
-        newParticles.reserve(particles.size());
-        std::vector<double> cdf(particles.size(), 0.0);
-        cdf[0] = particles[0].weight;
-        for (size_t i = 1; i < particles.size(); ++i) cdf[i] = cdf[i-1] + particles[i].weight;
-        std::uniform_real_distribution<double> u(0.0, 1.0 / static_cast<double>(particles.size()));
-        double start = u(rng);
-        double step = 1.0 / static_cast<double>(particles.size());
-        size_t idx = 0;
-        for (size_t i = 0; i < particles.size(); ++i) {
-            double target = start + i * step;
-            while (idx < cdf.size() && target > cdf[idx]) ++idx;
-            Particle p = particles[std::min(idx, particles.size()-1)];
-            p.weight = 1.0 / static_cast<double>(particles.size());
-            std::normal_distribution<double> jx(0.0, MOTION_NOISE_XY_STD * 0.05);
-            std::normal_distribution<double> jy(0.0, MOTION_NOISE_XY_STD * 0.05);
-            std::normal_distribution<double> jt(0.0, MOTION_NOISE_THETA_STD * 0.05);
-            p.pose.x = std::clamp(p.pose.x + jx(rng), 0.0, FIELD_WIDTH_MM);
-            p.pose.y = std::clamp(p.pose.y + jy(rng), 0.0, FIELD_LENGTH_MM);
-            p.pose.theta = wrapAngle(p.pose.theta + jt(rng));
-            newParticles.push_back(p);
-        }
-        particles.swap(newParticles);
-    }
-
-    Pose estimatePose() const {
-        double x = 0.0, y = 0.0, sinSum = 0.0, cosSum = 0.0;
-        for (const auto &p : particles) {
-            x += p.pose.x * p.weight;
-            y += p.pose.y * p.weight;
-            sinSum += std::sin(p.pose.theta) * p.weight;
-            cosSum += std::cos(p.pose.theta) * p.weight;
-        }
-        Pose est; est.x = x; est.y = y; est.theta = std::atan2(sinSum, cosSum);
-        return est;
-    }
-
-    void step(double dx_robot, double dy_robot, double dtheta) {
-        motionUpdate(dx_robot, dy_robot, dtheta);
-        measurementUpdateAndNormalize();
-        resampleIfNeeded();
-        Pose est = estimatePose();
-        chassis.setPose(est.x, est.y, est.theta);
-    }
-
-    Pose getEstimate() const { return estimatePose(); }
-
-    // Absolute pose reset using sensor pairs:
-    // - X from left/right pair (if both valid, average; if one valid, use it)
-    // - Y from front/back pair similarly
-    bool absoluteSensorPoseReset() {
-        int front_read = frontDist.get();
-        int right_read = rightDist.get();
-        int back_read  = backDist.get();
-        int left_read  = leftDist.get();
-
-        bool validF = (front_read >= SENSOR_MIN_MM && front_read <= SENSOR_MAX_MM);
-        bool validR = (right_read >= SENSOR_MIN_MM && right_read <= SENSOR_MAX_MM);
-        bool validB = (back_read  >= SENSOR_MIN_MM && back_read  <= SENSOR_MAX_MM);
-        bool validL = (left_read  >= SENSOR_MIN_MM && left_read  <= SENSOR_MAX_MM);
-
-        // Need at least one of each axis (x and y)
-        if (!( (validL || validR) && (validF || validB) )) return false;
-
-        // Compute robot_to_left_wall using left sensor: left_read - (-LEFT_SENSOR_X)  where -LEFT_SENSOR_X is leftwards offset
-        double x_from_left = NAN;
-        double x_from_right = NAN;
-        if (validL) {
-            double left_sensor_world = static_cast<double>(left_read);
-            double robot_left_to_wall = left_sensor_world - (-LEFT_SENSOR_X); // left sensor X negative => -LEFT_SENSOR_X is distance from origin toward left wall
-            x_from_left = robot_left_to_wall;
-        }
-        if (validR) {
-            double right_sensor_world = static_cast<double>(right_read);
-            double robot_right_to_wall = right_sensor_world - RIGHT_SENSOR_X; // RIGHT_SENSOR_X positive distance from origin to right sensor
-            // distance from left wall to robot origin = FIELD_WIDTH - robot_right_to_wall
-            x_from_right = FIELD_WIDTH_MM - robot_right_to_wall;
-        }
-
-        double x_est;
-        if (!std::isnan(x_from_left) && !std::isnan(x_from_right)) {
-            // average for robustness
-            x_est = 0.5 * (x_from_left + x_from_right);
-        } else if (!std::isnan(x_from_left)) {
-            x_est = x_from_left;
-        } else {
-            x_est = x_from_right;
-        }
-
-        // Y estimates via front/back
-        double y_from_front = NAN;
-        double y_from_back = NAN;
-        if (validF) {
-            double front_sensor_world = static_cast<double>(front_read);
-            double robot_front_to_wall = front_sensor_world - FRONT_SENSOR_Y;
-            // robot origin Y = FIELD_LENGTH - robot_front_to_wall
-            y_from_front = FIELD_LENGTH_MM - robot_front_to_wall;
-        }
-        if (validB) {
-            double back_sensor_world = static_cast<double>(back_read);
-            double robot_back_to_wall = back_sensor_world - (-BACK_SENSOR_Y); // BACK_SENSOR_Y negative => -BACK_SENSOR_Y distance behind origin
-            // robot origin Y = robot_back_to_wall
-            y_from_back = robot_back_to_wall;
-        }
-
-        double y_est;
-        if (!std::isnan(y_from_front) && !std::isnan(y_from_back)) {
-            y_est = 0.5 * (y_from_front + y_from_back);
-        } else if (!std::isnan(y_from_front)) {
-            y_est = y_from_front;
-        } else {
-            y_est = y_from_back;
-        }
-
-        if (x_est < 0.0 || x_est > FIELD_WIDTH_MM || y_est < 0.0 || y_est > FIELD_LENGTH_MM) {
-            return false;
-        }
-
-        Pose current = getEstimate();
-        Pose p; p.x = x_est; p.y = y_est; p.theta = current.theta;
-        chassis.setPose(p.x, p.y, p.theta);
-        initAroundPose(p, 120.0, 0.12);
-        return true;
-    }
-
-    const std::vector<Particle>& getParticles() const { return particles; }
-
-private:
-    lemlib::Chassis& chassis;
-    pros::Distance& frontDist;
-    pros::Distance& rightDist;
-    pros::Distance& backDist;
-    pros::Distance& leftDist;
-    std::vector<Particle> particles;
-
-    // methods below are same as public ones but accessible in class
-};
-
-// ---------------------------
-// Example usage glue (create sensors & instance)
-// ---------------------------
-static pros::Distance frontDist(FRONT_DIST_PORT);
-static pros::Distance rightDist(RIGHT_DIST_PORT);
-static pros::Distance backDist(BACK_DIST_PORT);
-static pros::Distance leftDist(LEFT_DIST_PORT);
-
-// Provide your actual lemlib::Chassis named 'chassis' in your project.
-// extern lemlib::Chassis chassis;
-static MCL4* globalMCL4 = nullptr;
-
-static Pose lastOdoPose = {0.0, 0.0, 0.0};
-static bool odoInitialized = false;
-
-static void mcl4UpdateFromOdometryLoop(lemlib::Chassis& chassisRef) {
-    if (!globalMCL4) return;
-    Pose current = { chassisRef.getPose().x, chassisRef.getPose().y, chassisRef.getPose().theta };
-    if (!odoInitialized) {
-        lastOdoPose = current;
-        odoInitialized = true;
-        return;
-    }
-    double dx_world = current.x - lastOdoPose.x;
-    double dy_world = current.y - lastOdoPose.y;
-    double dtheta   = wrapAngle(current.theta - lastOdoPose.theta);
-
-    double c = std::cos(lastOdoPose.theta);
-    double s = std::sin(lastOdoPose.theta);
-    double dx_robot =  c * dx_world + s * dy_world;
-    double dy_robot = -s * dx_world + c * dy_world;
-
-    globalMCL4->step(dx_robot, dy_robot, dtheta);
-    lastOdoPose = current;
+  return new_particles;
 }
 
-static void setupMCL4(lemlib::Chassis& chassisRef) {
-    if (globalMCL4) { delete globalMCL4; globalMCL4 = nullptr; }
-    globalMCL4 = new MCL4(chassisRef, frontDist, rightDist, backDist, leftDist);
-    // Optionally init around known start pose:
-    // Pose start = { 200.0, 200.0, 0.0 };
-    // globalMCL4->initAroundPose(start, 100.0, 0.1);
+// Resample particles based on their weights using systematic resampling.
+void resampleParticles() {
+  // Perform systematic resampling
+  std::vector<Particle> new_particles = weightedResample(particles);
+
+  // Apply noise to resampled particles to prevent sample impoverishment
+  std::normal_distribution<float> noise_x(0.0f, 0.1f); // Small noise in inches
+  std::normal_distribution<float> noise_y(0.0f, 0.1f);
+  std::normal_distribution<float> noise_theta(0.0f,
+                                              0.05f); // Small noise in degrees
+
+  for (auto &particle : new_particles) {
+    particle.pose.x += noise_x(gen);
+    particle.pose.y += noise_y(gen);
+    particle.pose.theta += noise_theta(gen);
+
+    // Normalize theta to stay within 0-360 degrees
+    particle.pose.theta = fmod(particle.pose.theta, 360.0f);
+    if (particle.pose.theta < 0) {
+      particle.pose.theta += 360.0f;
+    }
+  }
+  particles = new_particles;
+}
+
+// Modified getEstimatedPose function with filtering
+lemlib::Pose getEstimatedPose() {
+  lemlib::Pose rawEstimated(0, 0, 0);
+  float total_weight = 0.0f;
+
+  for (const auto &particle : particles) {
+    rawEstimated.x += particle.weight * particle.pose.x;
+    rawEstimated.y += particle.weight * particle.pose.y;
+    rawEstimated.theta += particle.weight * particle.pose.theta;
+    total_weight += particle.weight;
+  }
+
+  if (total_weight > 0) {
+    rawEstimated.x /= total_weight;
+    rawEstimated.y /= total_weight;
+    rawEstimated.theta /= total_weight;
+  }
+
+  // Apply low-pass filter
+  filteredPose.x =
+      FILTER_ALPHA * rawEstimated.x +
+      (1 - FILTER_ALPHA) *
+          filteredPose.x; // Apply filter to x {{ Applied filter to x }}
+  filteredPose.y =
+      FILTER_ALPHA * rawEstimated.y +
+      (1 - FILTER_ALPHA) *
+          filteredPose.y; // Apply filter to y {{ Applied filter to y }}
+
+  // Filter theta with angle wrapping
+  float theta_diff = rawEstimated.theta - filteredPose.theta;
+  if (theta_diff > 180)
+    theta_diff -= 360;
+  if (theta_diff < -180)
+    theta_diff += 360;
+  filteredPose.theta +=
+      FILTER_ALPHA *
+      theta_diff; // Apply filter to theta {{ Applied filter to theta }}
+
+  // Normalize theta
+  while (filteredPose.theta > 360)
+    filteredPose.theta -= 360;
+  while (filteredPose.theta < 0)
+    filteredPose.theta += 360;
+
+  // Apply odometry trust factor
+  lemlib::Pose blendedPose(0, 0, 0); // {{ Added blendedPose variable }}
+  blendedPose.x = ODOMETRY_TRUST_FACTOR * lastOdomPose.x +
+                  (1 - ODOMETRY_TRUST_FACTOR) *
+                      filteredPose.x; // {{ Blended x with odometry }}
+  blendedPose.y = ODOMETRY_TRUST_FACTOR * lastOdomPose.y +
+                  (1 - ODOMETRY_TRUST_FACTOR) *
+                      filteredPose.y; // {{ Blended y with odometry }}
+
+  // Handle theta blending with angle wrapping
+  theta_diff = filteredPose.theta -
+               lastOdomPose.theta; // {{ Recalculate theta_diff for blending }}
+  if (theta_diff > 180)
+    theta_diff -= 360;
+  if (theta_diff < -180)
+    theta_diff += 360;
+  blendedPose.theta =
+      lastOdomPose.theta + (1 - ODOMETRY_TRUST_FACTOR) *
+                               theta_diff; // {{ Blended theta with odometry }}
+
+  return blendedPose; // {{ Returning blendedPose }}
+}
+
+// Calculate motion delta - now calculates odometry delta
+lemlib::Pose calculateMotionDelta(const lemlib::Pose &currentOdomPose) {
+  // Calculate the change in position since the last update
+  lemlib::Pose delta(currentOdomPose.x - lastOdomPose.x,
+                     currentOdomPose.y - lastOdomPose.y,
+                     currentOdomPose.theta - lastOdomPose.theta);
+
+  // Update the last odometry position for next time
+  lastOdomPose = currentOdomPose;
+
+  // Add debug output to verify deltas are small when robot is static
+  printf("Motion Delta: (%.4f, %.4f, %.4f)\n", delta.x, delta.y, delta.theta);
+
+  return delta;
+}
+
+// Update the Monte Carlo Localization with the current chassis and sensor data.
+void updateMCL(lemlib::Chassis &chassis, float north_dist, float south_dist,
+               float east_dist, float west_dist) {
+  lemlib::Pose currentOdomPose = chassis.getPose();
+  lemlib::Pose motionDelta = calculateMotionDelta(currentOdomPose);
+
+  // Only update particles if there's significant motion
+  float motion_magnitude =
+      std::sqrt(motionDelta.x * motionDelta.x + motionDelta.y * motionDelta.y);
+  if (motion_magnitude > MOTION_NOISE_THRESHOLD) {
+    motionUpdate(motionDelta);
+  }
+
+  measurementUpdate(north_dist, south_dist, east_dist, west_dist);
+  resampleParticles();
+
+  lemlib::Pose estimatedPose = getEstimatedPose();
+  chassis.setPose(estimatedPose.x, estimatedPose.y, estimatedPose.theta);
+}
+
+// Add these new functions
+void mclTask(void *param) {
+  if (!chassisPtr)
+    return;
+
+  // Initialize with current pose
+  initializeParticles(chassisPtr->getPose());
+  lastOdomPose =
+      chassisPtr->getPose(); // Record initial pose for delta calculation
+  lastUpdateTime = pros::millis();
+
+  int resampleCounter = 0; // Only resample every 3rd update
+
+  while (mclRunning) {
+    // Get distance readings and filter unreliable values
+    float north = useNorthSensor ? dNorth.get() / 25.4 : -1;
+    float south = useSouthSensor ? dSouth.get() / 25.4 : -1;
+    float east = useEastSensor ? dEast.get() / 25.4 : -1;
+    float west = useWestSensor ? dWest.get() / 25.4 : -1;
+
+    // Apply confidence and size filters
+    int north_conf = dNorth.get_confidence();
+    int south_conf = dSouth.get_confidence();
+    int east_conf = dEast.get_confidence();
+    int west_conf = dWest.get_confidence();
+
+    int north_size = dNorth.get_object_size();
+    int south_size = dSouth.get_object_size();
+    int east_size = dEast.get_object_size();
+    int west_size = dWest.get_object_size();
+
+    const int MIN_CONFIDENCE = 45;
+    const int MIN_OBJECT_SIZE = 50;
+    const int MAX_OBJECT_SIZE = 401;
+
+    if (north_conf < MIN_CONFIDENCE || north_size < MIN_OBJECT_SIZE ||
+        north_size > MAX_OBJECT_SIZE || north >= 9999 || north > 210)
+      north = -1;
+    if (south_conf < MIN_CONFIDENCE || south_size < MIN_OBJECT_SIZE ||
+        south_size > MAX_OBJECT_SIZE || south >= 9999 || south > 210)
+      south = -1;
+    if (east_conf < MIN_CONFIDENCE || east_size < MIN_OBJECT_SIZE ||
+        east_size > MAX_OBJECT_SIZE || east >= 9999 || east > 210)
+      east = -1;
+    if (west_conf < MIN_CONFIDENCE || west_size < MIN_OBJECT_SIZE ||
+        west_size > MAX_OBJECT_SIZE || west >= 9999 || west > 210)
+      west = -1;
+
+    if (!useNorthSensor)
+      north = -1;
+    if (!useSouthSensor)
+      south = -1;
+    if (!useEastSensor)
+      east = -1;
+    if (!useWestSensor)
+      west = -1;
+
+    int currentTime = pros::millis();
+
+    // Only update MCL periodically or when significant motion has occurred
+    if (currentTime - lastUpdateTime >= UPDATE_INTERVAL) {
+      // Get current odometry pose and calculate delta
+      lemlib::Pose currentOdomPose = chassisPtr->getPose();
+      lemlib::Pose motionDelta = calculateMotionDelta(currentOdomPose);
+
+      // Motion update
+      if (std::sqrt(motionDelta.x * motionDelta.x +
+                    motionDelta.y * motionDelta.y) > MOTION_NOISE_THRESHOLD) {
+        motionUpdate(motionDelta);
+      }
+
+      // Measurement update
+      measurementUpdate(north, south, east, west);
+
+      // Only resample periodically to prevent particle depletion
+      resampleCounter++;
+      if (resampleCounter >= RESAMPLING_INTERVAL) {
+        resampleParticles();
+        resampleCounter = 0;
+      }
+
+      // Get estimated pose
+      lemlib::Pose estimatedPose = getEstimatedPose();
+
+      // Add debugging
+      pros::lcd::print(6, "Estimated: (%.2f, %.2f, %.2f) | Motion: (%.4f, %.4f, %.4f)\n",
+             estimatedPose.x, estimatedPose.y, estimatedPose.theta,
+             motionDelta.x, motionDelta.y, motionDelta.theta);
+
+      // Update chassis position
+      chassisPtr->setPose(estimatedPose.x, estimatedPose.y,
+                          estimatedPose.theta);
+
+      lastUpdateTime = currentTime;
+    }
+
+    pros::delay(MCL_DELAY);
+  }
+}
+
+void startMCL(lemlib::Chassis &chassis) {
+  if (mclTaskHandle != nullptr) {
+    stopMCL(); // Stop existing task if running
+  }
+
+  chassisPtr = &chassis;
+  mclRunning = true;
+  mclTaskHandle = new pros::Task(mclTask, nullptr, "MCL Task");
+}
+
+void stopMCL() {
+  if (mclTaskHandle != nullptr) {
+    mclRunning = false;
+    pros::delay(MCL_DELAY * 2); // Give task time to stop
+    delete mclTaskHandle;
+    mclTaskHandle = nullptr;
+    chassisPtr = nullptr;
+  }
 }
