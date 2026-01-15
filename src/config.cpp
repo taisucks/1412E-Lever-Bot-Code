@@ -15,8 +15,8 @@ pros::adi::DigitalOut lift('A');
 pros::adi::DigitalOut hood('D');
 lemlib::Drivetrain drivetrain(&left_motor_group, // left motor group
                               &right_motor_group, // right motor group
-                              9.7, // 10 inch track width
-                              lemlib::Omniwheel::NEW_325, // using new 4" omnis
+                              9.7, // track width
+                              lemlib::Omniwheel::NEW_325, // wheel
                               360, // drivetrain rpm
                               2 // horizontal drift
 );
