@@ -32,18 +32,21 @@ void lever_control(){
             intake.move_velocity(600);
         }
         else if(lever_state == "yeet"){
+            double time = pros::millis();
+            double delta_time = 0;
             hood.set_value(true);
             hood_up=true;
             driver_intake_override=true;
             lever.move_velocity(lever_speed);
             intake.move_velocity(600);
             pros::delay(67);
-            while(lever.get_position()<lever_target&&lever_state=="yeet"){
+            while(lever.get_position()<lever_target&&lever_state=="yeet"&&delta_time<1500){
+                delta_time=pros::millis()-time;
                 intake.move_velocity(600);
-                lever.move_velocity(lever_speed);
+                lever.move_voltage(lever_speed*120);
                 pros::delay(20);
             }
-            pros::delay(2-00);
+            pros::delay(200);
             lever_state = "revert";
             driver_intake_override=false;
             lever_target = 530;

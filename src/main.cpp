@@ -5,7 +5,7 @@
 #include "subsystems.h"
 #include "mcl.hpp"
 // initialize function. Runs on program startup
-int auton_select = 5;
+int auton_select = 1;
 
 
 void autonomous(){
@@ -23,7 +23,8 @@ void print_brain(){
 		pros::lcd::print(0, "X: %f", chassis.getPose().x); // x
 		pros::lcd::print(1, "Y: %f", chassis.getPose().y); // y
 		pros::lcd::print(2, "Theta: %f", chassis.getPose().theta); // heading
-		pros::lcd::print(4, "%f", lever.get_position());	
+		pros::lcd::print(4, "%f", lever.get_position());
+		pros::lcd::print(5, "%d", auton_select);	
 		pros::delay(100);
 	}
 }
@@ -56,7 +57,7 @@ void opcontrol() {
 			}
 		}
 		if(master.get_digital_new_press(E_CONTROLLER_DIGITAL_L1)) set_lever_state("yeet");
-		if(master.get_digital_new_press(E_CONTROLLER_DIGITAL_UP)) set_lever_state("yeet", 530, 20);
+		if(master.get_digital_new_press(E_CONTROLLER_DIGITAL_UP)) set_lever_state("yeet", 560, 32);
 		if(master.get_digital_new_press(E_CONTROLLER_DIGITAL_L2)) toggle_wing();
 		if(master.get_digital_new_press(E_CONTROLLER_DIGITAL_Y)) toggle_loader();
 		if(master.get_digital_new_press(E_CONTROLLER_DIGITAL_A)) toggle_lift(); 
