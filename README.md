@@ -22,4 +22,22 @@ These processes govern how creating software is handled. Unfortunately, there is
 ## Localization and Odometry: 
 Odometry is a method of estimating a robot's position of the field by tracking it's movement over time. Localization is important because it allows the robot to determine it's position relative to its starting point on the field. 
 
-The Robot's position is tracked through motor encoders and distance sensors. 
+The Robot's position is tracked through a combination of motor encoders and distance sensors. The robot's pose (x, y, theta) is tracked using Lemlib. 
+
+With just the drivetrain motor encoders, these errors may emerge:
+1. Wheel slippage
+2. Sensor inaccuracy
+3. Alignment error
+4. Unexpected drift sideways
+
+This is why we use MCL which combines the wheel odometry and distance readings to estimate a point by:
+1. Calculating changes in position using odometry
+2. Creating particles which represent noise
+3. Weighing the particles
+4. Resampling particles based on their weights
+5. Estimate a new position
+6. Updating the chassis pose using the estimated position
+
+This helps eliminate most error while using minimal hardware (only four distance sensors)
+
+## Autonomous routines:
